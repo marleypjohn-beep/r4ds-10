@@ -13,3 +13,120 @@ library(rvest)
 library(httr2)
 library(purrr)
 ```
+
+```{r}
+#| cache: true
+
+snap_urls <- c(
+  "https://web.archive.org/web/20150101/https://www.imdb.com/chart/top/",
+  "https://web.archive.org/web/20170101/https://www.imdb.com/chart/top/",
+  "https://web.archive.org/web/20190101/https://www.imdb.com/chart/top/",
+  "https://web.archive.org/web/20210101/https://www.imdb.com/chart/top/",
+  "https://web.archive.org/web/20220201012049/https://www.imdb.com/chart/top/"
+)
+
+snap_years <- c(2015, 2017, 2019, 2021, 2022)
+
+scrape_snapshot <- function(url, snap_year) {
+  page <- request(url) |>
+    req_timeout(60) |>
+    req_retry(max_tries = 3, retry_on_failure = TRUE) |>
+    req_perform() |>
+    resp_body_html()
+
+  movie_table <- page |> html_element("table")
+
+  vote_tooltips <- movie_table |>
+    html_elements("td strong") |>
+    html_attr("title")
+
+  movie_table |>
+    html_table() |>
+    select(rank_title_year = `Rank & Title`, rating = `IMDb Rating`) |>
+    mutate(
+      rank_title_year = str_squish(rank_title_year),
+      number = parse_number(
+        str_extract(vote_tooltips, "(?<=based on )[0-9,]+")
+      )
+    ) |>
+    separate_wider_regex(
+      rank_title_year,
+      patterns = c(
+        rank = "\\d+", "\\. ",
+        title = ".+", " \\(",
+        year = "\\d{4}", "\\)$"
+      )
+    ) |>
+    mutate(
+      snap_year = .env$snap_year,
+      rank = as.integer(rank),
+      year = as.integer(year)
+    ) |>
+    select(snap_year, rank, title, year, rating, number)
+}
+
+imdb_snapshots <- map2(snap_urls, snap_years, scrape_snapshot) |>
+  list_rbind()
+```
+
+```{r}
+decade_avg <- imdb_snapshots |>
+  filter(snap_year %in% c(2015, 2022)) |>
+  select(title, year, snap_year, rank) |>
+  pivot_wider(
+    names_from = snap_year,
+    values_from = rank,
+    names_prefix = "rank_"
+  ) |>
+  drop_na(rank_2015, rank_2022) |>
+  mutate(
+    rank_change = rank_2015 - rank_2022,
+    decade = (year %/% 10L) * 10L
+  ) |>
+  group_by(decade) |>
+  summarise(avg_rank_change = mean(rank_change), .groups = "drop") |>
+  arrange(decade)
+
+print(decade_avg, n = Inf)
+```
+
+```{r}
+imdb_snapshots |>
+  group_by(title, year) |>
+  summarise(snapshot_count = n_distinct(snap_year), .groups = "drop") |>
+  count(snapshot_count, name = "films")
+```
+
+```{r}
+#| fig-height: 6
+
+decade_avg |>
+  mutate(
+    direction = case_when(
+      avg_rank_change > 0 ~ "Rose",
+      avg_rank_change < 0 ~ "Fell"
+    )
+  ) |>
+  ggplot(aes(
+    x = avg_rank_change,
+    y = fct_rev(factor(decade)),
+    fill = direction
+  )) +
+  geom_col(width = 0.75) +
+  geom_vline(xintercept = 0, color = "grey30", linewidth = 0.6) +
+  scale_y_discrete(labels = function(decades) paste0(decades, "s")) +
+  scale_fill_manual(
+    values = c(Rose = "#176B87", Fell = "#B8433E"),
+    na.translate = FALSE
+  ) +
+  labs(
+    title = "How IMDb Rankings Shifted by Release Decade",
+    subtitle = "Average change in IMDb Top 250 rank from 2015 to 2022",
+    x = "Average positions gained or lost",
+    y = "Release decade",
+    fill = "Rank direction",
+    caption = "Sample: 190 films ranked in both the 2015 and 2022 snapshots."
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
